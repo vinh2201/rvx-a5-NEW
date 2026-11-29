@@ -333,3 +333,15 @@ internal val BytecodePatchContext.commentIconMethodMatch by composingFirstMethod
 }
 
 // endregion
+
+// region DIAG (temporary: remove with the diagnostics of the extension)
+
+// 16.40.36: xyt.n(commentRenderer, ..., map, boolean) = binds the like / dislike buttons and the like count below a comment.
+internal val BytecodePatchContext.commentToolbarBindMethodMatch by composingFirstMethod {
+    definingClass("Lxyt;")
+    name("n")
+    returnType("V")
+    parameterTypes("L", "L", "Ljava/util/Map;", "Z")
+}
+
+// endregion

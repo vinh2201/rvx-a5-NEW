@@ -4,9 +4,15 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageView;
+import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
 import java.util.Map;
@@ -210,7 +216,9 @@ public final class MissingResourcesPatch {
             if (icon == null) return null;
 
             icon = icon.mutate();
-            icon.setTint(getIconTint(context, attribute));
+            int tint = getIconTint(context, attribute);
+            icon.setTint(tint);
+            diagCommentIcon(context, drawable, attribute, tint, icon); // DIAG
             return icon;
         } catch (Exception ex) {
             LogHelper.printException(MissingResourcesPatch.class, "Failed to load the icon of a comment button: " + drawable, ex);
@@ -507,6 +515,12 @@ public final class MissingResourcesPatch {
      * @return the id of the icon to use, or 0 to let the app resolve the name as usual.
      */
     public static int getDarkDrawableId(Context context, String type, String name) {
+        int result = resolveDarkDrawableId(context, type, name);
+        diagNameLookup(context, name, result); // DIAG
+        return result;
+    }
+
+    private static int resolveDarkDrawableId(Context context, String type, String name) {
         try {
             if (context == null || name == null || !"drawable".equals(type)) return 0;
 
@@ -548,6 +562,12 @@ public final class MissingResourcesPatch {
      * @return the id to use.
      */
     public static int getDarkIconId(int id) {
+        int result = resolveDarkIconId(id);
+        diagIconLookup(id, result); // DIAG
+        return result;
+    }
+
+    private static int resolveDarkIconId(int id) {
         try {
             if (id == 0) return 0;
 
@@ -574,6 +594,227 @@ public final class MissingResourcesPatch {
         } catch (Exception ex) {
             LogHelper.printException(MissingResourcesPatch.class, "Failed to look up the white thumb icon", ex);
             return id;
+        }
+    }
+
+    // endregion
+
+    // region DIAG (temporary: remove when the comment icons, the like icon and the replies are fixed)
+
+    private static int diagCommentIcons, diagButtonRows, diagThumbLoads, diagNameLookups, diagIconLookups;
+    private static long diagStart;
+
+    private static void diag(String message) {
+        LogHelper.info(MissingResourcesPatch.class, "DIAG " + message);
+    }
+
+    private static String entry(Resources resources, int id) {
+        try {
+            return id == 0 ? "0" : Integer.toHexString(id) + "=" + resources.getResourceEntryName(id);
+        } catch (Exception ex) {
+            return Integer.toHexString(id) + "=?";
+        }
+    }
+
+    private static boolean isThumb(String name) {
+        return name != null && (name.contains("thumb_up") || name.contains("thumb_down") || name.contains("thumbs_up") || name.contains("thumbs_down"));
+    }
+
+    private static String callers(int skip) {
+        StackTraceElement[] frames = new Throwable().getStackTrace();
+        StringBuilder text = new StringBuilder();
+        for (int i = skip; i < frames.length && i < skip + 7; i++) {
+            if (i > skip) text.append(" < ");
+            text.append(frames[i].getClassName()).append('.').append(frames[i].getMethodName()).append(':').append(frames[i].getLineNumber());
+        }
+        return text.toString();
+    }
+
+    /** Called with every drawable that Context.getDrawable loads (only the thumbs are written). */
+    public static void onDrawableLoad(Context context, int id) {
+        if (context != null) onDrawableLoad(context.getResources(), id, "Context.getDrawable");
+    }
+
+    /** Called with every drawable that Resources.getDrawable(id, theme) loads (only the thumbs are written). */
+    public static void onDrawableLoad(Resources resources, int id) {
+        onDrawableLoad(resources, id, "Resources.getDrawable");
+    }
+
+    private static void onDrawableLoad(Resources resources, int id, String how) {
+        if (id == 0 || resources == null || diagThumbLoads >= 60) return;
+
+        try {
+            long now = System.currentTimeMillis();
+            if (diagStart == 0) diagStart = now;
+            if (now - diagStart > 15 * 60 * 1000L) {
+                diagThumbLoads = 60;
+                return;
+            }
+
+            String name = resources.getResourceEntryName(id);
+            if (!isThumb(name)) return;
+
+            diagThumbLoads++;
+            diag("thumb drawable loaded: " + name + " via " + how + " from " + callers(3));
+        } catch (Exception ignored) {
+            // Not a resource of this app.
+        }
+    }
+
+    private static void diagNameLookup(Context context, String name, int result) {
+        if (diagNameLookups >= 40 || context == null || !isThumb(name)) return;
+
+        diagNameLookups++;
+        diag("name lookup: " + name + " -> " + entry(context.getResources(), result) + ", dark theme of this context: "
+                + (getDarkTextColor(context) != null) + ", context: " + context.getClass().getSimpleName());
+    }
+
+    private static void diagIconLookup(int id, int result) {
+        if (diagIconLookups >= 40 || id == 0) return;
+
+        try {
+            Context context = ReVancedUtils.getContext();
+            if (context == null) return;
+
+            String name = context.getResources().getResourceEntryName(id);
+            if (!isThumb(name)) return;
+
+            TextColorOfTheme last = lastTextColor;
+            diagIconLookups++;
+            diag("icon table: " + name + " -> " + entry(context.getResources(), result) + ", last theme: "
+                    + (last == null ? "unknown" : last.darkColor == null ? "light" : "dark"));
+        } catch (Exception ignored) {
+            // Not a resource of this app.
+        }
+    }
+
+    private static void diagCommentIcon(Context context, int drawable, int attribute, int tint, Drawable icon) {
+        if (diagCommentIcons >= 12) return;
+
+        diagCommentIcons++;
+        Resources resources = context.getResources();
+        diag("comment icon: drawable " + entry(resources, drawable) + ", attribute " + entry(resources, attribute)
+                + ", tint " + Integer.toHexString(tint) + ", class " + icon.getClass().getSimpleName()
+                + ", size " + icon.getIntrinsicWidth() + "x" + icon.getIntrinsicHeight()
+                + ", dark theme: " + (getDarkTextColor(context) != null));
+    }
+
+    /** Called when the width of the reply box is 0 and the division is skipped. */
+    public static void onEditTextWidthZero() {
+        LogHelper.printException(MissingResourcesPatch.class, "The reply box has width 0, counted as 1");
+    }
+
+    /**
+     * Called when the like / dislike / count views of a comment were bound (visible). Writes what they look like after the first
+     * layout: size, visibility, alpha, drawable, and how many pixels the view really paints.
+     */
+    public static void debugCommentButtons(final ImageView like, final TextView count, final ImageView dislike) {
+        try {
+            if (diagButtonRows >= 5) return;
+
+            final int row = ++diagButtonRows;
+            like.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        describeCommentButtons(row, like, count, dislike);
+                    } catch (Throwable ex) {
+                        diag("comment buttons #" + row + ": failed " + ex);
+                    }
+                }
+            }, 1500);
+        } catch (Throwable ex) {
+            diag("comment buttons: failed " + ex);
+        }
+    }
+
+    private static void describeCommentButtons(int row, ImageView like, TextView count, ImageView dislike) {
+        Resources resources = like.getResources();
+        StringBuilder text = new StringBuilder("comment buttons #" + row + ":");
+
+        text.append(describeImage("like", like)).append(describeImage("dislike", dislike));
+        text.append(" count[text=").append(count.getText()).append(" vis=").append(count.getVisibility())
+                .append(' ').append(count.getWidth()).append('x').append(count.getHeight())
+                .append(" at ").append(count.getLeft()).append(',').append(count.getTop())
+                .append(" color=").append(Integer.toHexString(count.getCurrentTextColor())).append(']');
+
+        if (like.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) like.getParent();
+            text.append(" parent[").append(parent.getClass().getSimpleName()).append(' ').append(parent.getWidth()).append('x')
+                    .append(parent.getHeight()).append(" at ").append(parent.getLeft()).append(',').append(parent.getTop());
+            for (int i = 0; i < parent.getChildCount() && i < 12; i++) {
+                View child = parent.getChildAt(i);
+                text.append(" | ").append(child.getClass().getSimpleName()).append(' ').append(entry(resources, child.getId()))
+                        .append(" vis=").append(child.getVisibility()).append(' ').append(child.getWidth()).append('x')
+                        .append(child.getHeight()).append(" at ").append(child.getLeft());
+            }
+            text.append(']');
+        }
+
+        diag(text.toString());
+    }
+
+    private static String describeImage(String label, ImageView view) {
+        Drawable drawable = view.getDrawable();
+        int width = view.getWidth(), height = view.getHeight();
+
+        StringBuilder text = new StringBuilder(" ").append(label).append("[vis=").append(view.getVisibility())
+                .append(" shown=").append(view.isShown()).append(" alpha=").append(view.getAlpha())
+                .append(" imageAlpha=").append(view.getImageAlpha()).append(' ').append(width).append('x').append(height)
+                .append(" at ").append(view.getLeft()).append(',').append(view.getTop());
+
+        ColorStateList tint = view.getImageTintList();
+        text.append(" imageTint=").append(tint == null ? "none" : Integer.toHexString(tint.getDefaultColor()))
+                .append(" filter=").append(view.getColorFilter() == null ? "none" : "set");
+
+        if (drawable == null) {
+            text.append(" drawable=null");
+        } else {
+            text.append(" drawable=").append(drawable.getClass().getSimpleName()).append(' ').append(drawable.getIntrinsicWidth())
+                    .append('x').append(drawable.getIntrinsicHeight()).append(" alpha=").append(drawable.getAlpha());
+        }
+
+        if (width > 0 && height > 0 && width * height < 400000) {
+            text.append(" paintedByView=").append(paintedPixels(view, null, width, height));
+
+            if (drawable != null && drawable.getConstantState() != null) {
+                Drawable copy = drawable.getConstantState().newDrawable().mutate();
+                text.append(" paintedByDrawable=").append(paintedPixels(null, copy, width, height));
+            }
+        }
+
+        return text.append(']').toString();
+    }
+
+    /** Paints a view (or a drawable) into a bitmap and returns "count of visible pixels / average color". */
+    private static String paintedPixels(View view, Drawable drawable, int width, int height) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            if (view != null) {
+                view.draw(canvas);
+            } else {
+                drawable.setBounds(0, 0, width, height);
+                drawable.draw(canvas);
+            }
+
+            int[] pixels = new int[width * height];
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+
+            int painted = 0;
+            long red = 0, green = 0, blue = 0;
+            for (int pixel : pixels) {
+                if (Color.alpha(pixel) == 0) continue;
+                painted++;
+                red += Color.red(pixel);
+                green += Color.green(pixel);
+                blue += Color.blue(pixel);
+            }
+
+            return painted == 0 ? "0" : painted + "/avg#" + Integer.toHexString((int) (red / painted)) + "," + Integer.toHexString((int) (green / painted))
+                    + "," + Integer.toHexString((int) (blue / painted));
+        } finally {
+            bitmap.recycle();
         }
     }
 

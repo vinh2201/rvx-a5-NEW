@@ -14,6 +14,7 @@ import app.revanced.patches.youtube.misc.missingresources.fingerprints.attribute
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.blackIconTableMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.blackIconTableWithFlagMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.commentIconMethodMatch
+import app.revanced.patches.youtube.misc.missingresources.fingerprints.commentToolbarBindMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.contextGetDrawableMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.editTextHintLineCountMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.iconTypeEnumMethodMatch
@@ -90,6 +91,7 @@ val addMissingResourcesBytecodePatch = bytecodePatch(
             addInstructionsWithLabels(
                 0,
                 """
+                    invoke-static {p0, p1}, $EXTENSION_CLASS_DESCRIPTOR->onDrawableLoad(Landroid/content/Context;I)V
                     if-nez p1, :original
                     invoke-static {p0, p1}, $EXTENSION_CLASS_DESCRIPTOR->getDrawable(Landroid/content/Context;I)Landroid/graphics/drawable/Drawable;
                     move-result-object p0
@@ -104,6 +106,7 @@ val addMissingResourcesBytecodePatch = bytecodePatch(
             addInstructionsWithLabels(
                 0,
                 """
+                    invoke-static {p0, p1}, $EXTENSION_CLASS_DESCRIPTOR->onDrawableLoad(Landroid/content/res/Resources;I)V
                     if-nez p1, :original
                     invoke-static {p0, p1, p2}, $EXTENSION_CLASS_DESCRIPTOR->getDrawable(Landroid/content/res/Resources;ILandroid/content/res/Resources${'$'}Theme;)Landroid/graphics/drawable/Drawable;
                     move-result-object p0
@@ -456,6 +459,7 @@ val addMissingResourcesBytecodePatch = bytecodePatch(
                 divideIndex,
                 """
                     if-nez v$divisorRegister, :divide
+                    invoke-static {}, $EXTENSION_CLASS_DESCRIPTOR->onEditTextWidthZero()V
                     const/16 v$divisorRegister, 0x1
                 """,
                 ExternalLabel("divide", getInstruction(divideIndex))
@@ -472,5 +476,35 @@ val addMissingResourcesBytecodePatch = bytecodePatch(
                 return-object p0
             """
         )
+
+        // 15. DIAG (temporary): what the like / dislike / count views of a comment look like after they were bound.
+        commentToolbarBindMethodMatch.method.apply {
+            val instructions = implementation!!.instructions.toList()
+
+            fun Instruction.isSetVisibilityOf(owner: String): Boolean {
+                val reference = (this as? ReferenceInstruction)?.reference as? MethodReference ?: return false
+                return reference.definingClass == owner && reference.name == "setVisibility"
+            }
+
+            // ImageView.setVisibility (like), move, TextView.setVisibility (count), ImageView.setVisibility (dislike).
+            val index = (0 until instructions.size - 3).firstOrNull { i ->
+                instructions[i].isSetVisibilityOf("Landroid/widget/ImageView;") &&
+                    instructions[i + 2].isSetVisibilityOf("Landroid/widget/TextView;") &&
+                    instructions[i + 3].isSetVisibilityOf("Landroid/widget/ImageView;")
+            }
+
+            if (index != null) {
+                val like = (instructions[index] as FiveRegisterInstruction).registerC
+                val count = (instructions[index + 2] as FiveRegisterInstruction).registerC
+                val dislike = (instructions[index + 3] as FiveRegisterInstruction).registerC
+
+                if (like < 16 && count < 16 && dislike < 16) {
+                    addInstruction(
+                        index + 4,
+                        "invoke-static {v$like, v$count, v$dislike}, $EXTENSION_CLASS_DESCRIPTOR->debugCommentButtons(Landroid/widget/ImageView;Landroid/widget/TextView;Landroid/widget/ImageView;)V"
+                    )
+                }
+            }
+        }
     }
 }
