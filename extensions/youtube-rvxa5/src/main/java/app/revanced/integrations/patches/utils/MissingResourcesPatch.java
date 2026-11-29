@@ -1,6 +1,8 @@
 package app.revanced.integrations.patches.utils;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
@@ -9,13 +11,23 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.ImageView;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -515,8 +527,9 @@ public final class MissingResourcesPatch {
      * @return the id of the icon to use, or 0 to let the app resolve the name as usual.
      */
     public static int getDarkDrawableId(Context context, String type, String name) {
+        diagTrigger(context); // DIAG
         int result = resolveDarkDrawableId(context, type, name);
-        diagNameLookup(context, name, result); // DIAG
+        diagNameLookup(context, type, name, result); // DIAG
         return result;
     }
 
@@ -661,8 +674,15 @@ public final class MissingResourcesPatch {
         }
     }
 
-    private static void diagNameLookup(Context context, String name, int result) {
-        if (diagNameLookups >= 40 || context == null || !isThumb(name)) return;
+    private static void diagNameLookup(Context context, String type, String name, int result) {
+        if (context == null || name == null) return;
+
+        if (!isThumb(name)) {
+            diagUnresolvedName(context, type, name, result);
+            return;
+        }
+
+        if (diagNameLookups >= 40) return;
 
         diagNameLookups++;
         diag("name lookup: " + name + " -> " + entry(context.getResources(), result) + ", dark theme of this context: "
@@ -815,6 +835,346 @@ public final class MissingResourcesPatch {
                     + "," + Integer.toHexString((int) (blue / painted));
         } finally {
             bitmap.recycle();
+        }
+    }
+
+    // ----- Diagnostic 7: every second, dump the views of the comments / replies panel and the picture views that show icons -----
+
+    private static WeakReference<Activity> diagActivity;
+    private static long diagLastTrigger;
+    private static boolean diagPolling;
+    private static int diagTreeDumps, diagIconLines, diagUnresolvedNames;
+    private static String diagLastSignature = "";
+    private static final Set<String> diagSeen = Collections.synchronizedSet(new HashSet<String>());
+    private static Handler diagHandler;
+
+    private static final Runnable DIAG_POLL = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (System.currentTimeMillis() - diagLastTrigger > 5 * 60 * 1000L) {
+                    synchronized (MissingResourcesPatch.class) {
+                        diagPolling = false;
+                    }
+                    return;
+                }
+
+                diagTick();
+            } catch (Throwable ex) {
+                diag("poll failed: " + ex);
+            }
+
+            diagHandler.postDelayed(this, 1000);
+        }
+    };
+
+    /** Remembers the activity and starts the 1 second poll (it stops 5 minutes after the last call). */
+    private static void diagTrigger(Context context) {
+        try {
+            Context current = context;
+            while (current instanceof ContextWrapper && !(current instanceof Activity)) {
+                current = ((ContextWrapper) current).getBaseContext();
+            }
+
+            synchronized (MissingResourcesPatch.class) {
+                if (current instanceof Activity) diagActivity = new WeakReference<>((Activity) current);
+                diagLastTrigger = System.currentTimeMillis();
+                if (diagPolling || diagActivity == null) return;
+
+                diagPolling = true;
+                if (diagHandler == null) diagHandler = new Handler(Looper.getMainLooper());
+            }
+
+            diagHandler.postDelayed(DIAG_POLL, 1000);
+        } catch (Throwable ignored) {
+            // Diagnostic only.
+        }
+    }
+
+    /** Names of drawables that the server asks for and that this app does not have (they are drawn as nothing). */
+    private static void diagUnresolvedName(Context context, String type, String name, int result) {
+        if (diagUnresolvedNames >= 60 || !"drawable".equals(type)) return;
+        if (!diagSeen.add("name:" + name)) return;
+
+        try {
+            if (ResourceUtils.identifier(name, ResourceType.DRAWABLE, context) != 0) return;
+
+            diagUnresolvedNames++;
+            diag("name that this app does not have: " + name + " -> substitute " + entry(context.getResources(), result));
+        } catch (Throwable ignored) {
+            // Diagnostic only.
+        }
+    }
+
+    private static void diagTick() {
+        Activity activity = diagActivity == null ? null : diagActivity.get();
+        if (activity == null || activity.isFinishing() || activity.getWindow() == null) return;
+
+        View root = activity.getWindow().getDecorView();
+        int refresherId = activity.getResources().getIdentifier("section_list_refresher", "id", activity.getPackageName());
+
+        List<View> refreshers = new ArrayList<>();
+        List<ImageView> icons = new ArrayList<>();
+        diagCollect(root, refresherId, refreshers, icons, 0);
+
+        for (ImageView icon : icons) diagIcon(icon);
+
+        StringBuilder signature = new StringBuilder();
+        for (View refresher : refreshers) signature.append(diagSummary(refresher)).append(';');
+
+        String now = signature.toString();
+        if (now.equals(diagLastSignature)) return;
+        diagLastSignature = now;
+
+        if (refreshers.isEmpty()) {
+            diag("panel: no section_list_refresher in the window");
+            return;
+        }
+
+        if (diagTreeDumps >= 20) return;
+        diagTreeDumps++;
+
+        StringBuilder out = new StringBuilder("tree dump #").append(diagTreeDumps).append(" (").append(refreshers.size())
+                .append(" section_list_refresher) at ").append(System.currentTimeMillis() % 1000000).append('\n');
+        for (View refresher : refreshers) {
+            diagChain(refresher, out);
+            diagDump(refresher, 0, new int[]{200}, out);
+        }
+        diagFlush(out);
+    }
+
+    private static void diagCollect(View view, int refresherId, List<View> refreshers, List<ImageView> icons, int depth) {
+        if (depth > 60) return;
+
+        if (refresherId != 0 && view.getId() == refresherId) refreshers.add(view);
+        if (view instanceof ImageView && "ajoq".equals(view.getClass().getName())) icons.add((ImageView) view);
+
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child != null) diagCollect(child, refresherId, refreshers, icons, depth + 1);
+            }
+        }
+    }
+
+    /** One line for each picture view of the app (the Litho image) that is built from a resource: once per state. */
+    private static void diagIcon(ImageView view) {
+        if (diagIconLines >= 80) return;
+
+        String source = diagSourceName(view);
+        // 0: the picture comes from a URL / bytes (a thumbnail, an avatar). Not interesting.
+        if (source == null || source.startsWith("0(")) return;
+
+        String key = "icon:" + System.identityHashCode(view) + source + view.isShown();
+        if (!diagSeen.add(key)) return;
+
+        diagIconLines++;
+        diag("litho icon src=" + source + describeImage("view", view));
+    }
+
+    private static String diagSourceName(ImageView view) {
+        if (!"ajoq".equals(view.getClass().getName())) return null;
+
+        try {
+            Field field = view.getClass().getDeclaredField("d");
+            field.setAccessible(true);
+            Object source = field.get(view);
+            if (source == null) return "none";
+
+            Method method = Class.forName("syu").getMethod("c", Context.class, Class.forName("aoht"));
+            method.setAccessible(true);
+            int id = (Integer) method.invoke(null, view.getContext(), source);
+            return id == 0 ? "0(url, bytes or a name that this app does not have)" : entry(view.getResources(), id);
+        } catch (Throwable ex) {
+            return "?" + ex.getClass().getSimpleName();
+        }
+    }
+
+    private static String diagSummary(View view) {
+        StringBuilder text = new StringBuilder();
+        text.append(view.isShown()).append(',').append(view.getWidth()).append('x').append(view.getHeight());
+
+        List<View> recyclers = new ArrayList<>();
+        diagFindRecyclers(view, recyclers, 0);
+        for (View recycler : recyclers) {
+            text.append('|').append(diagRecycler(recycler)).append(" children=").append(((ViewGroup) recycler).getChildCount());
+        }
+
+        return text.toString();
+    }
+
+    private static void diagFindRecyclers(View view, List<View> recyclers, int depth) {
+        if (depth > 60) return;
+
+        if (diagIsRecycler(view)) recyclers.add(view);
+
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child != null) diagFindRecyclers(child, recyclers, depth + 1);
+            }
+        }
+    }
+
+    private static boolean diagIsRecycler(View view) {
+        for (Class<?> type = view.getClass(); type != null; type = type.getSuperclass()) {
+            if ("android.support.v7.widget.RecyclerView".equals(type.getName())) return true;
+        }
+        return false;
+    }
+
+    /** The adapter of a RecyclerView of this app version: field "m" (class vy), item count "b()". */
+    private static String diagRecycler(View recycler) {
+        try {
+            Class<?> type = recycler.getClass();
+            while (type != null && !"android.support.v7.widget.RecyclerView".equals(type.getName())) type = type.getSuperclass();
+            if (type == null) return "adapter=?";
+
+            Field field = type.getDeclaredField("m");
+            field.setAccessible(true);
+            Object adapter = field.get(recycler);
+            if (adapter == null) return "adapter=null";
+
+            Method count = Class.forName("vy").getMethod("b");
+            count.setAccessible(true);
+            return "adapter=" + diagClassName(adapter.getClass()) + " items=" + count.invoke(adapter);
+        } catch (Throwable ex) {
+            return "adapter=?" + ex.getClass().getSimpleName();
+        }
+    }
+
+    private static String diagClassName(Class<?> type) {
+        String name = type.getName();
+        return name.substring(name.lastIndexOf('.') + 1);
+    }
+
+    private static String diagId(View view) {
+        int id = view.getId();
+        if (id == 0 || id == -1) return "-";
+
+        try {
+            return view.getResources().getResourceEntryName(id);
+        } catch (Exception ex) {
+            return Integer.toHexString(id);
+        }
+    }
+
+    private static String diagBrief(View view) {
+        StringBuilder text = new StringBuilder(diagClassName(view.getClass())).append(' ').append(diagId(view)).append(' ')
+                .append(view.getWidth()).append('x').append(view.getHeight()).append(" at ").append(view.getLeft()).append(',')
+                .append(view.getTop());
+        if (view.getVisibility() != 0) text.append(" vis=").append(view.getVisibility());
+        if (view.getAlpha() != 1f) text.append(" alpha=").append(view.getAlpha());
+        return text.toString();
+    }
+
+    /** The parents of the view, and the children of the first two of them. */
+    private static void diagChain(View view, StringBuilder out) {
+        out.append("chain:");
+
+        ViewParent parent = view.getParent();
+        View first = null, second = null;
+        for (int i = 0; i < 8 && parent instanceof View; i++) {
+            View ancestor = (View) parent;
+            out.append(" < ").append(diagBrief(ancestor));
+            if (i == 0) first = ancestor;
+            if (i == 1) second = ancestor;
+            parent = ancestor.getParent();
+        }
+        out.append('\n');
+
+        diagChildren("children of the parent", first, out);
+        diagChildren("children of the grandparent", second, out);
+    }
+
+    private static void diagChildren(String label, View parent, StringBuilder out) {
+        if (!(parent instanceof ViewGroup)) return;
+
+        ViewGroup group = (ViewGroup) parent;
+        out.append(label).append(':');
+        for (int i = 0; i < group.getChildCount() && i < 12; i++) {
+            View child = group.getChildAt(i);
+            if (child != null) out.append(" [").append(diagBrief(child)).append(']');
+        }
+        out.append('\n');
+    }
+
+    private static void diagDump(View view, int depth, int[] budget, StringBuilder out) {
+        if (budget[0] <= 0) return;
+        budget[0]--;
+
+        for (int i = 0; i < depth && i < 40; i++) out.append(' ');
+        out.append(diagBrief(view));
+
+        if (view instanceof TextView) {
+            CharSequence text = ((TextView) view).getText();
+            String shown = text == null ? "" : text.toString().replace('\n', ' ');
+            if (shown.length() > 24) shown = shown.substring(0, 24);
+            out.append(" text='").append(shown).append("' color=").append(Integer.toHexString(((TextView) view).getCurrentTextColor()));
+        }
+
+        if (view instanceof ImageView) {
+            ImageView image = (ImageView) view;
+            Drawable drawable = image.getDrawable();
+            out.append(" img=");
+            if (drawable == null) {
+                out.append("null");
+            } else {
+                out.append(drawable.getClass().getSimpleName()).append(' ').append(drawable.getIntrinsicWidth()).append('x')
+                        .append(drawable.getIntrinsicHeight());
+            }
+            if (image.getImageTintList() != null) out.append(" tint=").append(Integer.toHexString(image.getImageTintList().getDefaultColor()));
+            if (image.getColorFilter() != null) out.append(" filter");
+
+            int width = view.getWidth(), height = view.getHeight();
+            if (width > 0 && height > 0 && width * height < 160000) {
+                try {
+                    out.append(" painted=").append(paintedPixels(view, null, width, height));
+                } catch (Throwable ex) {
+                    out.append(" painted=?");
+                }
+            }
+
+            String source = diagSourceName(image);
+            if (source != null) out.append(" src=").append(source);
+        }
+
+        boolean recycler = diagIsRecycler(view);
+        if (recycler) out.append(' ').append(diagRecycler(view));
+        out.append('\n');
+
+        if (!(view instanceof ViewGroup)) return;
+
+        ViewGroup group = (ViewGroup) view;
+        int count = group.getChildCount();
+        // A list: the first three rows are enough.
+        int limit = recycler ? Math.min(count, 3) : count;
+        for (int i = 0; i < limit; i++) {
+            View child = group.getChildAt(i);
+            if (child != null) diagDump(child, depth + 1, budget, out);
+        }
+
+        if (limit < count) {
+            for (int i = 0; i <= depth && i < 40; i++) out.append(' ');
+            out.append("... ").append(count - limit).append(" more children\n");
+        }
+    }
+
+    /** Writes a long text in pieces that the log accepts. */
+    private static void diagFlush(StringBuilder out) {
+        String text = out.toString();
+        int start = 0;
+        while (start < text.length()) {
+            int end = Math.min(text.length(), start + 3000);
+            if (end < text.length()) {
+                int newline = text.lastIndexOf('\n', end);
+                if (newline > start) end = newline + 1;
+            }
+
+            diag(text.substring(start, end));
+            start = end;
         }
     }
 
