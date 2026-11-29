@@ -274,3 +274,62 @@ internal val BytecodePatchContext.resourceByNameMethodMatch by composingFirstMet
 }
 
 // endregion
+
+// region Black icon table (like button on the dark theme)
+
+private fun com.android.tools.smali.dexlib2.iface.Method.callsEnumMapContainsKey(): Boolean =
+    implementation?.instructions?.any { instruction ->
+        val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
+        reference != null && reference.definingClass == "Ljava/util/EnumMap;" && reference.name == "containsKey"
+    } ?: false
+
+// 16.40.36: gnf.b(armu, boolean)I = the table of the black icons (icon type -> drawable id, EnumMap) with the "selected" flag.
+// It is the only public final (type, boolean)->int method that reads an EnumMap.
+internal val BytecodePatchContext.blackIconTableWithFlagMethodMatch by composingFirstMethod {
+    accessFlags(AccessFlags.PUBLIC, AccessFlags.FINAL)
+    returnType("I")
+    parameterTypes("L", "Z")
+    custom { callsEnumMapContainsKey() }
+}
+
+// 16.40.36: gnf.a(armu)I, the same table without the flag (looked up inside the class found above).
+internal val ClassDef.blackIconTableMethodMatch by ClassDefComposing.composingFirstMethod {
+    accessFlags(AccessFlags.PUBLIC, AccessFlags.FINAL)
+    returnType("I")
+    parameterTypes("L")
+    custom { callsEnumMapContainsKey() }
+}
+
+// endregion
+
+// region Reply composer (crash when the comment replies open)
+
+/** True when the method measures the bounds of a text (Paint.getTextBounds). */
+private fun com.android.tools.smali.dexlib2.iface.Method.callsGetTextBounds(): Boolean =
+    implementation?.instructions?.any { instruction ->
+        val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
+        reference != null && reference.definingClass == "Landroid/graphics/Paint;" && reference.name == "getTextBounds"
+    } ?: false
+
+// 16.40.36: afsc.a(EditText)I = number of lines that the hint of an empty reply box needs (width of the hint / width of the box + 1).
+// It runs from a posted Runnable (afrz) after the text of the reply box changed; when the box has not been laid out yet (width 0,
+// seen when the replies of a comment open with a spoofed 20.x client) the division throws ArithmeticException and the app closes.
+internal val BytecodePatchContext.editTextHintLineCountMethodMatch by composingFirstMethod {
+    returnType("I")
+    parameterTypes("Landroid/widget/EditText;")
+    custom { callsGetTextBounds() }
+}
+
+// region Icons of the comment buttons
+
+// 16.40.36: yde.g(Context, drawable id, theme attribute) = picture of the like / dislike button below a comment: loads the drawable with
+// Context.getDrawable, wraps it and paints it with the color of the theme attribute (setTint). It does not make the drawable independent
+// (mutate) and a color that is not found becomes 0 = transparent, which left the icons below the comments invisible.
+// (ymj.y and ubg.H have the same parameters but are public.)
+internal val BytecodePatchContext.commentIconMethodMatch by composingFirstMethod {
+    accessFlags(AccessFlags.PRIVATE, AccessFlags.STATIC)
+    returnType(DRAWABLE)
+    parameterTypes("Landroid/content/Context;", "I", "I")
+}
+
+// endregion

@@ -11,7 +11,11 @@ import app.revanced.patcher.patch.bytecodePatch
 import app.revanced.patches.youtube.misc.integrations.patch.integrationsPatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.actionBarConfigMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.attributeResolverMethodMatch
+import app.revanced.patches.youtube.misc.missingresources.fingerprints.blackIconTableMethodMatch
+import app.revanced.patches.youtube.misc.missingresources.fingerprints.blackIconTableWithFlagMethodMatch
+import app.revanced.patches.youtube.misc.missingresources.fingerprints.commentIconMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.contextGetDrawableMethodMatch
+import app.revanced.patches.youtube.misc.missingresources.fingerprints.editTextHintLineCountMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.iconTypeEnumMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.iconTypeFromNumberMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.lithoTextBindMethodMatch
@@ -411,5 +415,62 @@ val addMissingResourcesBytecodePatch = bytecodePatch(
         }
 
         // endregion
+
+        // 12. White thumbs on the dark theme: the like button of the video (and every picture that is looked up by icon type)
+        //     gets the black thumb drawable from the table of the black icons and is not painted with the color of the theme.
+        //     Every return of the two lookup methods of that table goes through the extension, which returns the white sibling
+        //     of a black thumb when the theme is dark (see MissingResourcesPatch.getDarkIconId); any other id is returned as it is.
+        listOf(
+            blackIconTableWithFlagMethodMatch.method,
+            blackIconTableWithFlagMethodMatch.immutableClassDef.blackIconTableMethodMatch.method,
+        ).forEach { method ->
+            val returns = method.implementation!!.instructions.withIndex()
+                .filter { it.value.opcode == Opcode.RETURN }
+                .map { it.index to (it.value as OneRegisterInstruction).registerA }
+
+            check(returns.isNotEmpty()) { "The black icon table method has no return instruction" }
+
+            // From the last to the first, so that the indexes that are still to be used do not move.
+            returns.asReversed().forEach { (index, register) ->
+                method.addInstructions(
+                    index,
+                    """
+                        invoke-static {v$register}, $EXTENSION_CLASS_DESCRIPTOR->getDarkIconId(I)I
+                        move-result v$register
+                    """
+                )
+            }
+        }
+
+        // 13. Replies of a comment: the reply box asks how many lines its hint needs and divides by the width of the box. With the
+        //     box not laid out yet its width is 0 and the division closed the app (ArithmeticException: divide by zero).
+        //     A width of 0 is now counted as 1 (the result is only a number of lines, at least 1).
+        editTextHintLineCountMethodMatch.method.apply {
+            val divideIndex = implementation!!.instructions.indexOfFirst { it.opcode == Opcode.DIV_INT_2ADDR }
+            check(divideIndex >= 0) { "The hint line count method has no div-int/2addr instruction" }
+
+            // div-int/2addr vA, vB: vB (the width of the box) is the divisor.
+            val divisorRegister = (getInstruction(divideIndex) as TwoRegisterInstruction).registerB
+
+            addInstructionsWithLabels(
+                divideIndex,
+                """
+                    if-nez v$divisorRegister, :divide
+                    const/16 v$divisorRegister, 0x1
+                """,
+                ExternalLabel("divide", getInstruction(divideIndex))
+            )
+        }
+
+        // 14. Icons of the like / dislike buttons below a comment: painted by an independent copy of the drawable, with a color that
+        //     is never transparent (see MissingResourcesPatch.getCommentIcon). The original code of the method stays behind the return.
+        commentIconMethodMatch.method.addInstructions(
+            0,
+            """
+                invoke-static {p0, p1, p2}, $EXTENSION_CLASS_DESCRIPTOR->getCommentIcon(Landroid/content/Context;II)Landroid/graphics/drawable/Drawable;
+                move-result-object p0
+                return-object p0
+            """
+        )
     }
 }
