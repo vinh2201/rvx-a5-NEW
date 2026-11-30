@@ -14,6 +14,7 @@ import app.revanced.patches.youtube.misc.missingresources.fingerprints.attribute
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.blackIconTableMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.blackIconTableWithFlagMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.commentIconMethodMatch
+import app.revanced.patches.youtube.misc.missingresources.fingerprints.commentRepliesFooterMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.commentToolbarBindMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.contextGetDrawableMethodMatch
 import app.revanced.patches.youtube.misc.missingresources.fingerprints.editTextHintLineCountMethodMatch
@@ -476,6 +477,27 @@ val addMissingResourcesBytecodePatch = bytecodePatch(
                 return-object p0
             """
         )
+
+        // 16. Replies of a comment: the footer ("add a reply" box, Elements) is not built. With the spoofed client it is measured as tall as
+        //     the whole panel and the panel uses its height as the bottom padding of the list, so the list was 0 px tall and the panel blank
+        //     after about 1 second (the replies show for a moment, then the footer is laid out). The code that asks the response whether it
+        //     has a footer gets "no footer" (the same path as a response without one: the panel shows the list at its full height).
+        commentRepliesFooterMethodMatch.method.apply {
+            val instructions = implementation!!.instructions.toList()
+
+            val fieldIndex = instructions.indexOfFirst { instruction ->
+                val reference = (instruction as? ReferenceInstruction)?.reference as? FieldReference
+                reference != null && reference.name == "elementsSectionListFooterRenderer"
+            }
+            check(fieldIndex >= 0) { "The replies method has no reference to elementsSectionListFooterRenderer" }
+
+            // sget-object (the footer renderer), invoke-virtual {response, renderer} ...->qg(...)Z, move-result vA, if-eqz vA, :no_footer
+            val moveResultIndex = (fieldIndex + 1 until instructions.size).first { instructions[it].opcode == Opcode.MOVE_RESULT }
+            val register = (instructions[moveResultIndex] as OneRegisterInstruction).registerA
+            check(register < 16) { "The footer check uses a register that const/4 cannot write" }
+
+            addInstruction(moveResultIndex + 1, "const/4 v$register, 0x0")
+        }
 
         // 15. DIAG (temporary): what the like / dislike / count views of a comment look like after they were bound.
         commentToolbarBindMethodMatch.method.apply {

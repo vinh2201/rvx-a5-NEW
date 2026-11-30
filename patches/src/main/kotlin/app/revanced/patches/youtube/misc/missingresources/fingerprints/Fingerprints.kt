@@ -320,6 +320,21 @@ internal val BytecodePatchContext.editTextHintLineCountMethodMatch by composingF
     custom { callsGetTextBounds() }
 }
 
+// region Footer of the replies panel (blank panel when the replies of a comment open)
+
+// 16.40.36: nxq.a(Object) = the replies of a comment arrived (CommentRepliesEngagementPanel, nxw). When the response has an
+// elementsSectionListFooterRenderer (the "add a reply" box of a newer server) it builds an Elements footer (nyn), adds it to the panel and
+// the panel (nxo.a) uses the height of the footer as the BOTTOM PADDING of the list. With a spoofed 20.x client the footer is measured as
+// tall as the whole panel (1348 px in the log), so the padding eats the whole list (the list is 0 px tall) and the panel is blank.
+internal val BytecodePatchContext.commentRepliesFooterMethodMatch by composingFirstMethod {
+    definingClass("Lnxq;")
+    name("a")
+    returnType("V")
+    parameterTypes("Ljava/lang/Object;")
+}
+
+// endregion
+
 // region Icons of the comment buttons
 
 // 16.40.36: yde.g(Context, drawable id, theme attribute) = picture of the like / dislike button below a comment: loads the drawable with

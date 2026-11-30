@@ -843,7 +843,7 @@ public final class MissingResourcesPatch {
     private static WeakReference<Activity> diagActivity;
     private static long diagLastTrigger;
     private static boolean diagPolling;
-    private static int diagTreeDumps, diagIconLines, diagUnresolvedNames;
+    private static int diagTreeDumps, diagIconLines, diagSmallImages, diagUnresolvedNames;
     private static String diagLastSignature = "";
     private static final Set<String> diagSeen = Collections.synchronizedSet(new HashSet<String>());
     private static Handler diagHandler;
@@ -927,7 +927,7 @@ public final class MissingResourcesPatch {
         diagLastSignature = now;
 
         if (refreshers.isEmpty()) {
-            diag("panel: no section_list_refresher in the window");
+            diag("panel: no list (SwipeRefreshLayout) in the window");
             return;
         }
 
@@ -935,7 +935,7 @@ public final class MissingResourcesPatch {
         diagTreeDumps++;
 
         StringBuilder out = new StringBuilder("tree dump #").append(diagTreeDumps).append(" (").append(refreshers.size())
-                .append(" section_list_refresher) at ").append(System.currentTimeMillis() % 1000000).append('\n');
+                .append(" SwipeRefreshLayout) at ").append(System.currentTimeMillis() % 1000000).append('\n');
         for (View refresher : refreshers) {
             diagChain(refresher, out);
             diagDump(refresher, 0, new int[]{200}, out);
@@ -946,7 +946,9 @@ public final class MissingResourcesPatch {
     private static void diagCollect(View view, int refresherId, List<View> refreshers, List<ImageView> icons, int depth) {
         if (depth > 60) return;
 
-        if (refresherId != 0 && view.getId() == refresherId) refreshers.add(view);
+        if ((refresherId != 0 && view.getId() == refresherId) || view.getClass().getName().endsWith("SwipeRefreshLayout")) {
+            refreshers.add(view);
+        }
         if (view instanceof ImageView && "ajoq".equals(view.getClass().getName())) icons.add((ImageView) view);
 
         if (view instanceof ViewGroup) {
@@ -963,8 +965,21 @@ public final class MissingResourcesPatch {
         if (diagIconLines >= 80) return;
 
         String source = diagSourceName(view);
-        // 0: the picture comes from a URL / bytes (a thumbnail, an avatar). Not interesting.
-        if (source == null || source.startsWith("0(")) return;
+        if (source == null) return;
+
+        if (source.startsWith("0(")) {
+            // The picture comes from a URL / bytes (a thumbnail, an avatar) or from a name that this app does not have.
+            // Only the small ones that are on screen (an icon is about 45-100 px) are interesting.
+            int width = view.getWidth(), height = view.getHeight();
+            if (diagSmallImages >= 60 || !view.isShown() || width < 24 || width > 100 || height < 24 || height > 100) return;
+
+            String smallKey = "small:" + System.identityHashCode(view) + width + "x" + height;
+            if (!diagSeen.add(smallKey)) return;
+
+            diagSmallImages++;
+            diag("litho image WITHOUT resource name" + describeImage("view", view));
+            return;
+        }
 
         String key = "icon:" + System.identityHashCode(view) + source + view.isShown();
         if (!diagSeen.add(key)) return;
