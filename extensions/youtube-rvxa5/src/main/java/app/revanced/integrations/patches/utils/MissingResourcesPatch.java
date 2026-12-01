@@ -843,7 +843,8 @@ public final class MissingResourcesPatch {
     private static WeakReference<Activity> diagActivity;
     private static long diagLastTrigger;
     private static boolean diagPolling;
-    private static int diagTreeDumps, diagIconLines, diagSmallImages, diagUnresolvedNames;
+    private static int diagTreeDumps, diagIconLines, diagLikeDumps, diagUnresolvedNames;
+    private static boolean diagWatchPage;
     private static String diagLastSignature = "";
     private static final Set<String> diagSeen = Collections.synchronizedSet(new HashSet<String>());
     private static Handler diagHandler;
@@ -893,7 +894,7 @@ public final class MissingResourcesPatch {
 
     /** Names of drawables that the server asks for and that this app does not have (they are drawn as nothing). */
     private static void diagUnresolvedName(Context context, String type, String name, int result) {
-        if (diagUnresolvedNames >= 60 || !"drawable".equals(type)) return;
+        if (diagUnresolvedNames >= 300 || !"drawable".equals(type)) return;
         if (!diagSeen.add("name:" + name)) return;
 
         try {
@@ -911,81 +912,92 @@ public final class MissingResourcesPatch {
         if (activity == null || activity.isFinishing() || activity.getWindow() == null) return;
 
         View root = activity.getWindow().getDecorView();
-        int refresherId = activity.getResources().getIdentifier("section_list_refresher", "id", activity.getPackageName());
+        int panelId = activity.getResources().getIdentifier("engagement_panel", "id", activity.getPackageName());
 
-        List<View> refreshers = new ArrayList<>();
+        List<View> panels = new ArrayList<>();
+        List<View> lists = new ArrayList<>();
         List<ImageView> icons = new ArrayList<>();
-        diagCollect(root, refresherId, refreshers, icons, 0);
+        diagCollect(root, panelId, panels, lists, icons, 0);
 
+        diagWatchPage = false;
         for (ImageView icon : icons) diagIcon(icon);
 
+        // The panels (comments, replies...) have the id engagement_panel. If a build does not have it, the lists of the watch page are used.
+        List<View> targets = !panels.isEmpty() ? panels : (diagWatchPage ? lists : new ArrayList<View>());
+        if (targets.isEmpty()) {
+            // Closed: the next opening is dumped again (the cap counts openings, not the whole life of the process).
+            diagTreeDumps = 0;
+            diagLastSignature = "";
+            return;
+        }
+
         StringBuilder signature = new StringBuilder();
-        for (View refresher : refreshers) signature.append(diagSummary(refresher)).append(';');
+        for (View target : targets) signature.append(diagSummary(target)).append(';');
 
         String now = signature.toString();
         if (now.equals(diagLastSignature)) return;
         diagLastSignature = now;
 
-        if (refreshers.isEmpty()) {
-            diag("panel: no list (SwipeRefreshLayout) in the window");
-            return;
-        }
-
-        if (diagTreeDumps >= 20) return;
+        if (diagTreeDumps >= 12) return;
         diagTreeDumps++;
 
-        StringBuilder out = new StringBuilder("tree dump #").append(diagTreeDumps).append(" (").append(refreshers.size())
-                .append(" SwipeRefreshLayout) at ").append(System.currentTimeMillis() % 1000000).append('\n');
-        for (View refresher : refreshers) {
-            diagChain(refresher, out);
-            diagDump(refresher, 0, new int[]{200}, out);
+        StringBuilder out = new StringBuilder("tree dump #").append(diagTreeDumps).append(" (").append(targets.size())
+                .append(panels.isEmpty() ? " list" : " engagement_panel").append(") at ")
+                .append(System.currentTimeMillis() % 1000000).append('\n');
+        for (View target : targets) {
+            diagChain(target, out);
+            diagDump(target, 0, new int[]{260}, out);
         }
         diagFlush(out);
     }
 
-    private static void diagCollect(View view, int refresherId, List<View> refreshers, List<ImageView> icons, int depth) {
+    private static void diagCollect(View view, int panelId, List<View> panels, List<View> lists, List<ImageView> icons, int depth) {
         if (depth > 60) return;
 
-        if ((refresherId != 0 && view.getId() == refresherId) || view.getClass().getName().endsWith("SwipeRefreshLayout")) {
-            refreshers.add(view);
-        }
+        if (panelId != 0 && view.getId() == panelId) panels.add(view);
+        if (view.getClass().getName().endsWith("SwipeRefreshLayout")) lists.add(view);
         if (view instanceof ImageView && "ajoq".equals(view.getClass().getName())) icons.add((ImageView) view);
 
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
                 View child = group.getChildAt(i);
-                if (child != null) diagCollect(child, refresherId, refreshers, icons, depth + 1);
+                if (child != null) diagCollect(child, panelId, panels, lists, icons, depth + 1);
             }
         }
     }
 
     /** One line for each picture view of the app (the Litho image) that is built from a resource: once per state. */
     private static void diagIcon(ImageView view) {
-        if (diagIconLines >= 80) return;
-
         String source = diagSourceName(view);
-        if (source == null) return;
+        // null: not a picture of the app. 0(...): a URL / bytes (a thumbnail, an avatar) or a name that this app does not have.
+        if (source == null || source.startsWith("0(")) return;
 
-        if (source.startsWith("0(")) {
-            // The picture comes from a URL / bytes (a thumbnail, an avatar) or from a name that this app does not have.
-            // Only the small ones that are on screen (an icon is about 45-100 px) are interesting.
-            int width = view.getWidth(), height = view.getHeight();
-            if (diagSmallImages >= 60 || !view.isShown() || width < 24 || width > 100 || height < 24 || height > 100) return;
+        boolean dislike = source.contains("thumb_down");
+        if (dislike) diagWatchPage = true;
 
-            String smallKey = "small:" + System.identityHashCode(view) + width + "x" + height;
-            if (!diagSeen.add(smallKey)) return;
-
-            diagSmallImages++;
-            diag("litho image WITHOUT resource name" + describeImage("view", view));
-            return;
-        }
+        // Only the pictures of the like / dislike family: the others (the feed has hundreds) are not interesting.
+        if (!dislike && !source.contains("thumb") && !source.contains("like")) return;
 
         String key = "icon:" + System.identityHashCode(view) + source + view.isShown();
-        if (!diagSeen.add(key)) return;
+        if (diagIconLines < 60 && diagSeen.add(key)) {
+            diagIconLines++;
+            diag("litho icon src=" + source + describeImage("view", view));
+        }
 
-        diagIconLines++;
-        diag("litho icon src=" + source + describeImage("view", view));
+        // The like button of the watch page is not one of the named pictures: dump what is around the dislike picture
+        // (the same container has the like button, its count and the picture of the like).
+        if (dislike && view.isShown() && diagLikeDumps < 6 && diagSeen.add("likebox:" + System.identityHashCode(view))) {
+            diagLikeDumps++;
+
+            View ancestor = view;
+            for (int i = 0; i < 5 && ancestor.getParent() instanceof View; i++) ancestor = (View) ancestor.getParent();
+
+            StringBuilder out = new StringBuilder("like button box #").append(diagLikeDumps).append('\n');
+            diagChain(ancestor, out);
+            diagDump(ancestor, 0, new int[]{140}, out);
+            diagFlush(out);
+        }
     }
 
     private static String diagSourceName(ImageView view) {
